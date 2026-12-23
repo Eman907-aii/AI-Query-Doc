@@ -153,8 +153,21 @@ class SupabaseRAGQAService:
         answer = self._get_llm().answer(cleaned, chunks)
         answer_text = (answer.answer_text or "").strip()
         citations = [int(value) for value in _CITATION_RE.findall(answer_text)]
-        citation_valid = bool(answer_text and citations) and all(
+        answer_nonempty = bool(answer_text)
+        has_citation = bool(citations)
+        all_citations_in_range = has_citation and all(
             1 <= citation <= len(chunks) for citation in citations
+        )
+        citation_valid = answer_nonempty and has_citation and all_citations_in_range
+        logger.info(
+            "RAG citation validation: answer_nonempty=%s has_citation=%s "
+            "all_citations_in_range=%s retrieved_chunk_count=%d "
+            "final_validation_passed=%s.",
+            answer_nonempty,
+            has_citation,
+            all_citations_in_range,
+            len(chunks),
+            citation_valid,
         )
         if not citation_valid:
             return self._not_found()

@@ -383,17 +383,44 @@ def test_supabase_qa_logs_sanitized_retrieval_diagnostics(caplog):
     assert "groq-secret-not-for-logs" not in logs
     assert "db-password-not-for-logs" not in logs
     assert "api-auth-token-not-for-logs-32chars" not in logs
-    assert "citation validation" not in logs
+    assert "RAG citation validation:" in logs
     assert "Groq answer generated" not in logs
 
 
 @pytest.mark.parametrize(
-    "answer_text",
-    ["Unsupported answer.", "Claim with unknown source [2]."],
+    ("answer_text", "expected_flags", "should_pass"),
+    [
+        (
+            "",
+            "answer_nonempty=False has_citation=False all_citations_in_range=False",
+            False,
+        ),
+        (
+            "Unsupported answer.",
+            "answer_nonempty=True has_citation=False all_citations_in_range=False",
+            False,
+        ),
+        (
+            "Claim with source [2].",
+            "answer_nonempty=True has_citation=True all_citations_in_range=False",
+            False,
+        ),
+        (
+            "Claim with source [1].",
+            "answer_nonempty=True has_citation=True all_citations_in_range=True",
+            True,
+        ),
+    ],
 )
-def test_supabase_qa_fails_closed_without_valid_citations(answer_text, caplog):
+def test_supabase_qa_logs_privacy_safe_citation_validation(
+    answer_text,
+    expected_flags,
+    should_pass,
+    caplog,
+):
+    row = _retrieval_row()
     supabase = FakeSupabaseStore()
-    supabase.match_document_chunks = lambda *args, **kwargs: [_retrieval_row()]
+    supabase.match_document_chunks = lambda *args, **kwargs: [row]
     service = SupabaseRAGQAService(
         Settings(DATABASE_URL="postgresql://offline-test", GROQ_API_KEY="test-key"),
         supabase,
@@ -404,10 +431,47 @@ def test_supabase_qa_fails_closed_without_valid_citations(answer_text, caplog):
     with caplog.at_level("INFO", logger="api.services.supabase_rag"):
         response = service.answer("What leave?")
 
+    diagnostic = next(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("RAG citation validation:")
+    )
+    assert diagnostic == (
+        f"RAG citation validation: {expected_flags} "
+        f"retrieved_chunk_count=1 final_validation_passed={should_pass}."
+    )
+    if answer_text:
+        assert answer_text not in diagnostic
+    assert row["content"] not in diagnostic
+    assert row["filename"] not in diagnostic
+    assert "[1]" not in diagnostic
+    assert "[2]" not in diagnostic
+    if should_pass:
+        assert response.answer == answer_text
+    else:
+        assert response.answer.startswith(
+            "The answer to your question could not be found"
+        )
+
+
+@pytest.mark.parametrize(
+    "answer_text",
+    ["Unsupported answer.", "Claim with unknown source [2]."],
+)
+def test_supabase_qa_fails_closed_without_valid_citations(answer_text):
+    supabase = FakeSupabaseStore()
+    supabase.match_document_chunks = lambda *args, **kwargs: [_retrieval_row()]
+    service = SupabaseRAGQAService(
+        Settings(DATABASE_URL="postgresql://offline-test", GROQ_API_KEY="test-key"),
+        supabase,
+        embedding_service=FakeEmbedder(),
+        answer_service=FakeAnswerService(answer_text),
+    )
+
+    response = service.answer("What leave?")
+
     assert response.answer.startswith("The answer to your question could not be found")
     assert response.sources == []
-    assert "citation validation" not in caplog.text
-    assert "Groq answer generated" not in caplog.text
 
 
 def test_supabase_qa_returns_not_found_without_search_hits(caplog):
