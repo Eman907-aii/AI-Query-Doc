@@ -1,6 +1,8 @@
 """FastAPI application factory and Uvicorn entry point."""
 
 import hmac
+import logging
+import sys
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +15,39 @@ from api.services.qa import MockQAService, QAService
 from api.services.storage import DocumentStore, InMemoryDocumentStore
 from rag.supabase_store import SupabaseStore
 from rag.supabase_storage import SupabaseObjectStorage
+
+_RAG_DIAGNOSTIC_LOGGERS = (
+    "api.services.supabase_rag",
+    "rag.supabase_store",
+)
+_RAG_LOG_HANDLER_NAME = "ai_query_docs_rag_diagnostics_stderr"
+
+
+def _configure_rag_diagnostic_logging() -> None:
+    """Emit only sanitized RAG diagnostics at INFO without changing Uvicorn."""
+    for logger_name in _RAG_DIAGNOSTIC_LOGGERS:
+        app_logger = logging.getLogger(logger_name)
+        app_logger.setLevel(logging.INFO)
+        handler = next(
+            (
+                item
+                for item in app_logger.handlers
+                if item.get_name() == _RAG_LOG_HANDLER_NAME
+            ),
+            None,
+        )
+        if handler is not None and handler.stream is not sys.stderr:
+            app_logger.removeHandler(handler)
+            handler.close()
+            handler = None
+        if handler is None:
+            handler = logging.StreamHandler(sys.stderr)
+            handler.set_name(_RAG_LOG_HANDLER_NAME)
+            handler.setLevel(logging.INFO)
+            handler.setFormatter(
+                logging.Formatter("%(levelname)s %(name)s: %(message)s")
+            )
+            app_logger.addHandler(handler)
 
 
 def _select_qa_service(settings: Settings) -> QAService:
@@ -62,6 +97,7 @@ def create_app(
     supabase_store: SupabaseStore | None = None,
     supabase_storage: SupabaseObjectStorage | None = None,
 ) -> FastAPI:
+    _configure_rag_diagnostic_logging()
     settings = settings if settings is not None else Settings.from_env()
     app = FastAPI(
         title=settings.APP_NAME,
