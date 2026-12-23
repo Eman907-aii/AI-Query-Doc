@@ -125,16 +125,17 @@ def test_chunk_insert_rejects_bad_embedding_before_connection():
     connect.assert_not_called()
 
 
-def test_match_calls_exact_function_with_named_signature_order():
+def test_match_calls_exact_function_with_named_signature_order(caplog):
     store, _, _, cursor = _mock_store()
     expected = [{"chunk_id": uuid.uuid4(), "similarity": 0.8}]
     cursor.fetchall.return_value = expected
 
-    results = store.match_document_chunks(
-        [0.25] * EMBEDDING_DIMENSION,
-        match_threshold=0.42,
-        match_count=7,
-    )
+    with caplog.at_level("INFO", logger="rag.supabase_store"):
+        results = store.match_document_chunks(
+            [0.25] * EMBEDDING_DIMENSION,
+            match_threshold=0.42,
+            match_count=7,
+        )
 
     assert results == expected
     query, params = cursor.execute.call_args.args
@@ -144,6 +145,7 @@ def test_match_calls_exact_function_with_named_signature_order():
     assert "%s::integer" in query
     assert params == ("[" + ",".join(["0.25"] * EMBEDDING_DIMENSION) + "]", 0.42, 7)
     assert "chunk_id, document_id, chunk_index, content, filename, title" in query
+    assert "Vector search RPC returned 1 chunks." in caplog.text
 
 
 def test_match_rejects_invalid_count_before_connection():

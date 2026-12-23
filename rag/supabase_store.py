@@ -6,6 +6,7 @@ It performs no work at import time and never applies schema changes.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 EMBEDDING_DIMENSION = 384
+logger = logging.getLogger(__name__)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DOCUMENT_INSERT = """
     INSERT INTO public.documents
@@ -314,4 +316,6 @@ class SupabaseStore:
         with self._connect() as connection:
             with connection.cursor(row_factory=self._dict_row_factory()) as cursor:
                 cursor.execute(_MATCH_CHUNKS, (vector, threshold, match_count))
-                return list(cursor.fetchall())
+                rows = list(cursor.fetchall())
+                logger.info("Vector search RPC returned %d chunks.", len(rows))
+                return rows

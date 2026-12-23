@@ -91,6 +91,14 @@ class SupabaseRAGQAService:
         )
 
     @staticmethod
+    def _page_metadata_valid(row: Mapping) -> bool:
+        metadata = row.get("metadata") or {}
+        if not isinstance(metadata, Mapping):
+            return False
+        page = metadata.get("page_number", metadata.get("page"))
+        return not isinstance(page, bool) and isinstance(page, int) and page >= 1
+
+    @staticmethod
     def _not_found() -> AskResponse:
         return AskResponse(answer=NOT_FOUND_ANSWER, sources=[])
 
@@ -110,21 +118,45 @@ class SupabaseRAGQAService:
             match_threshold=self._settings.RETRIEVAL_MIN_SCORE,
             match_count=self._settings.RETRIEVAL_TOP_K,
         )
+        logger.info("RAG received %d chunks from retrieval RPC.", len(rows))
         chunks = []
-        for row in rows:
-            result = self._retrieval_result(row)
-            if result is not None:
-                chunks.append(result)
+        try:
+            for row in rows:
+                page_metadata_valid = self._page_metadata_valid(row)
+                chunk_index = row.get("chunk_index")
+                similarity = row.get("similarity")
+                score_display = (
+                    f"{float(similarity):.4f}"
+                    if isinstance(similarity, (int, float))
+                    and not isinstance(similarity, bool)
+                    else "invalid"
+                )
+                logger.info(
+                    "RAG retrieved chunk chunk_index=%s similarity=%s "
+                    "page_metadata_valid=%s.",
+                    (
+                        chunk_index
+                        if isinstance(chunk_index, int) and not isinstance(chunk_index, bool)
+                        else "invalid"
+                    ),
+                    score_display,
+                    page_metadata_valid,
+                )
+                result = self._retrieval_result(row)
+                if result is not None:
+                    chunks.append(result)
+        finally:
+            logger.info("RAG chunks remaining after validation: %d.", len(chunks))
         if not chunks:
             return self._not_found()
 
         answer = self._get_llm().answer(cleaned, chunks)
         answer_text = (answer.answer_text or "").strip()
         citations = [int(value) for value in _CITATION_RE.findall(answer_text)]
-        if not answer_text or not citations or any(
-            citation < 1 or citation > len(chunks) for citation in citations
-        ):
-            logger.info("Groq answer lacked valid document citations; returning not-found.")
+        citation_valid = bool(answer_text and citations) and all(
+            1 <= citation <= len(chunks) for citation in citations
+        )
+        if not citation_valid:
             return self._not_found()
 
         sources = [

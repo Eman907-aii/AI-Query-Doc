@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -344,11 +345,53 @@ def test_supabase_qa_calls_rpc_and_returns_grounded_source():
     assert llm.received[1][0].chunk_index == 2
 
 
+def test_supabase_qa_logs_sanitized_retrieval_diagnostics(caplog):
+    supabase = FakeSupabaseStore()
+    valid_row = _retrieval_row()
+    invalid_page_row = _retrieval_row(metadata={"page_number": 0})
+    supabase.match_document_chunks = lambda *args, **kwargs: [
+        valid_row,
+        invalid_page_row,
+    ]
+    llm = FakeAnswerService("Employees receive paid leave [1].")
+    service = SupabaseRAGQAService(
+        Settings(
+            DATABASE_URL="postgresql://db-user:db-password-not-for-logs@db.example.test/app",
+            GROQ_API_KEY="groq-secret-not-for-logs",
+            API_AUTH_TOKEN="api-auth-token-not-for-logs-32chars",
+        ),
+        supabase,
+        embedding_service=FakeEmbedder(),
+        answer_service=llm,
+    )
+
+    with caplog.at_level("INFO", logger="api.services.supabase_rag"):
+        service.answer("What leave do employees receive?")
+
+    logs = caplog.text
+    assert "RAG received 2 chunks from retrieval RPC." in logs
+    assert "chunk_index=2 similarity=0.8100 page_metadata_valid=True" in logs
+    assert "page_metadata_valid=False" in logs
+    assert "RAG chunks remaining after validation: 1." in logs
+    assert "leave.pdf" not in logs
+    filename_hash = hashlib.sha256(b"leave.pdf").hexdigest()[:12]
+    assert filename_hash not in logs
+    assert hashlib.sha256(b"leave.pdf").hexdigest() not in logs
+    assert "filename=" not in logs
+    assert valid_row["content"] not in logs
+    assert "What leave do employees receive?" not in logs
+    assert "groq-secret-not-for-logs" not in logs
+    assert "db-password-not-for-logs" not in logs
+    assert "api-auth-token-not-for-logs-32chars" not in logs
+    assert "citation validation" not in logs
+    assert "Groq answer generated" not in logs
+
+
 @pytest.mark.parametrize(
     "answer_text",
     ["Unsupported answer.", "Claim with unknown source [2]."],
 )
-def test_supabase_qa_fails_closed_without_valid_citations(answer_text):
+def test_supabase_qa_fails_closed_without_valid_citations(answer_text, caplog):
     supabase = FakeSupabaseStore()
     supabase.match_document_chunks = lambda *args, **kwargs: [_retrieval_row()]
     service = SupabaseRAGQAService(
@@ -358,13 +401,16 @@ def test_supabase_qa_fails_closed_without_valid_citations(answer_text):
         answer_service=FakeAnswerService(answer_text),
     )
 
-    response = service.answer("What leave?")
+    with caplog.at_level("INFO", logger="api.services.supabase_rag"):
+        response = service.answer("What leave?")
 
     assert response.answer.startswith("The answer to your question could not be found")
     assert response.sources == []
+    assert "citation validation" not in caplog.text
+    assert "Groq answer generated" not in caplog.text
 
 
-def test_supabase_qa_returns_not_found_without_search_hits():
+def test_supabase_qa_returns_not_found_without_search_hits(caplog):
     supabase = FakeSupabaseStore()
     supabase.match_document_chunks = lambda *args, **kwargs: []
     llm = FakeAnswerService("should not be called")
@@ -375,10 +421,13 @@ def test_supabase_qa_returns_not_found_without_search_hits():
         answer_service=llm,
     )
 
-    response = service.answer("Unrelated question")
+    with caplog.at_level("INFO", logger="api.services.supabase_rag"):
+        response = service.answer("Unrelated question")
 
     assert response.sources == []
     assert llm.received is None
+    assert "RAG received 0 chunks from retrieval RPC." in caplog.text
+    assert "RAG chunks remaining after validation: 0." in caplog.text
 
 
 def test_supabase_qa_requires_groq_without_falling_back_to_mock():
