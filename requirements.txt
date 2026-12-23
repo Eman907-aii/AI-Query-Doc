@@ -27,6 +27,10 @@ sentence-transformers>=3.0
 # supabase>=2.0
 
 # Groq LLM client (Day 5 — answer generation)
-groq>=0.9
+groq>=0.31
 
--r requirements-rag.txt
+# Supabase RAG (keep in sync with requirements-rag.txt)
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+psycopg[binary]>=3.2
+pypdf>=4.0
