@@ -26,9 +26,9 @@ class DocumentItem(BaseModel):
     doc_id: str = Field(min_length=1)
     filename: str = Field(min_length=1)
     file_type: Literal["PDF", "TXT"]
-    size_bytes: int = Field(gt=0)
+    size_bytes: int | None = Field(gt=0)
     uploaded_at: str = Field(min_length=1)
-    status: Literal["stored_mock", "indexed", "failed"]
+    status: Literal["stored_mock", "indexed", "active", "processing", "failed"]
 
 
 def _normalize_document(payload: dict) -> DocumentItem:
@@ -80,8 +80,25 @@ def get_api_base_url() -> str:
     return f"http://{host}:{port}"
 
 
-def format_file_size(size_bytes: int) -> str:
+def _get_api_auth_token() -> str:
+    """Read the backend bearer token from server environment or Streamlit secrets."""
+    token = os.getenv("API_AUTH_TOKEN", "").strip()
+    if token:
+        return token
+
+    from streamlit.errors import StreamlitSecretNotFoundError
+    import streamlit as st
+
+    try:
+        return str(st.secrets["API_AUTH_TOKEN"]).strip()
+    except (KeyError, StreamlitSecretNotFoundError):
+        return ""
+
+
+def format_file_size(size_bytes: int | None) -> str:
     """Format a byte count into a concise human-readable label."""
+    if size_bytes is None:
+        return "Size unavailable"
     if size_bytes < 1024:
         return f"{size_bytes} B"
     if size_bytes < 1024 * 1024:
@@ -124,9 +141,30 @@ def _request_json(
         return ApiResult(ok=False, error=str(exc))
 
     url = f"{resolved_base_url}{path}"
+    headers: dict[str, str] = {}
+    if path != "/health":
+        token = _get_api_auth_token()
+        if token:
+            endpoint = httpx.URL(resolved_base_url)
+            if endpoint.scheme != "https" and endpoint.host not in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }:
+                return ApiResult(
+                    ok=False,
+                    error="API_AUTH_TOKEN can only be sent to HTTPS endpoints.",
+                )
+            headers["Authorization"] = f"Bearer {token}"
     try:
         with httpx.Client(timeout=timeout) as client:
-            response = client.request(method, url, json=json_payload, files=files)
+            response = client.request(
+                method,
+                url,
+                json=json_payload,
+                files=files,
+                headers=headers,
+            )
             response.raise_for_status()
             payload = response.json()
     except httpx.ConnectError:

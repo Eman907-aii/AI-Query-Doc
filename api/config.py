@@ -25,6 +25,11 @@ class Settings(BaseModel):
     # Loaded from .env by from_env(); never logged or exposed in responses.
     DATABASE_URL: str = Field(default="")
     GROQ_API_KEY: str = Field(default="")
+    GROQ_MODEL: str = Field(default="openai/gpt-oss-120b", min_length=1)
+    SUPABASE_URL: str = Field(default="")
+    SUPABASE_SERVICE_ROLE_KEY: str = Field(default="")
+    SUPABASE_STORAGE_BUCKET: str = Field(default="documents", min_length=1)
+    API_AUTH_TOKEN: str = Field(default="", min_length=32)
 
     # ---- Retrieval relevance (Day 5 "not found" handling) ----
     # Cosine similarity threshold from all-MiniLM-L6-v2 (384-dim).  Related
@@ -37,8 +42,8 @@ class Settings(BaseModel):
     RETRIEVAL_TOP_K: int = Field(default=5, ge=1)
 
     # ---- Question-answering mode ----
-    # "auto"   (default) - use the real RAG pipeline when both DATABASE_URL
-    #                      and GROQ_API_KEY are configured, else the mock.
+    # "auto"   (default) - use Supabase RAG when DATABASE_URL is configured;
+    #                      without a database use the mock/demo service.
     # "rag"                  - force the real RAG pipeline (fails loudly if
     #                           credentials are missing).
     # "mock"                 - force the cited mock service (tests / demos).

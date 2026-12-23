@@ -28,3 +28,5 @@ sentence-transformers>=3.0
 
 # Groq LLM client (Day 5 — answer generation)
 groq>=0.9
+
+-r requirements-rag.txt

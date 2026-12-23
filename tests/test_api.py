@@ -267,11 +267,15 @@ class APIContractTests(unittest.TestCase):
             with self.subTest(origin=origin):
                 response = self.client.options("/upload", headers={
                     "Origin": origin, "Access-Control-Request-Method": "POST",
-                    "Access-Control-Request-Headers": "Content-Type",
+                    "Access-Control-Request-Headers": "Authorization, Content-Type",
                 })
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.headers["access-control-allow-origin"], origin)
                 self.assertIn("POST", response.headers["access-control-allow-methods"])
+                self.assertIn(
+                    "authorization",
+                    response.headers["access-control-allow-headers"].lower(),
+                )
                 actual = self.client.get("/documents", headers={"Origin": origin})
                 self.assertEqual(actual.headers["access-control-allow-origin"], origin)
         denied = self.client.options("/upload", headers={

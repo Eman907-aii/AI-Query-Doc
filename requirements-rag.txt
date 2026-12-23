@@ -1,0 +1,6 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
+sentence-transformers>=3.0
+psycopg[binary]>=3.2
+pypdf>=4.0
+groq>=0.31

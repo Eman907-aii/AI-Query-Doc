@@ -5,7 +5,7 @@ Verifies that DATABASE_URL and GROQ_API_KEY supplied only in .env
 (not exported to the process environment) are correctly picked up by:
 
     - Settings.from_env()          → fields populated
-    - _select_qa_service()         → RAGQAService selected when both present
+    - _select_qa_service()         → SupabaseRAGQAService when DATABASE_URL is present
     - indexing_enabled()           → True when DATABASE_URL is in settings
     - ingest_document()            → status "skipped" only when really absent
 
@@ -113,9 +113,8 @@ class TestSettingsCredentialFields(unittest.TestCase):
 
 class TestSelectQAService(unittest.TestCase):
     """
-    _select_qa_service() must use settings.DATABASE_URL and
-    settings.GROQ_API_KEY, NOT os.getenv(), so that .env-only credentials
-    activate the RAG pipeline.
+    _select_qa_service() must use     settings.DATABASE_URL, NOT os.getenv(), so that .env-only credentials
+    activate Supabase retrieval without falling back to mock answers.
     """
 
     def _service_type(self, db_url: str, groq_key: str, mode: str = "auto"):
@@ -127,20 +126,22 @@ class TestSelectQAService(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DATABASE_URL", None)
             os.environ.pop("GROQ_API_KEY", None)
-            with patch("api.services.rag.RAGQAService.__init__",
-                       return_value=None):
+            with (
+                patch("api.services.rag.RAGQAService.__init__", return_value=None),
+                patch("api.services.supabase_rag.SupabaseRAGQAService.__init__", return_value=None),
+            ):
                 svc = _select_qa_service(s)
         return type(svc).__name__
 
-    def test_both_credentials_in_settings_selects_rag(self):
-        """With both credentials in Settings (auto mode) → RAGQAService."""
+    def test_database_url_selects_supabase_rag_with_groq_configured(self):
+        """A configured Supabase database selects SupabaseRAGQAService."""
         name = self._service_type("postgresql://host/db", "gsk_key")
-        self.assertEqual(name, "RAGQAService")
+        self.assertEqual(name, "SupabaseRAGQAService")
 
-    def test_missing_groq_key_in_settings_selects_mock(self):
-        """DATABASE_URL set but no GROQ_API_KEY in Settings → MockQAService."""
+    def test_missing_groq_key_does_not_fall_back_to_mock(self):
+        """With a database, missing Groq is reported at request time, not mocked."""
         name = self._service_type("postgresql://host/db", "")
-        self.assertEqual(name, "MockQAService")
+        self.assertEqual(name, "SupabaseRAGQAService")
 
     def test_missing_database_url_in_settings_selects_mock(self):
         """GROQ_API_KEY set but no DATABASE_URL in Settings → MockQAService."""
@@ -157,10 +158,10 @@ class TestSelectQAService(unittest.TestCase):
         name = self._service_type("postgresql://host/db", "gsk_key", mode="mock")
         self.assertEqual(name, "MockQAService")
 
-    def test_mode_rag_selects_rag_when_both_set(self):
-        """QA_MODE=rag with both credentials → RAGQAService."""
+    def test_mode_rag_selects_supabase_rag_when_database_is_set(self):
+        """QA_MODE=rag uses Supabase when its database is configured."""
         name = self._service_type("postgresql://host/db", "gsk_key", mode="rag")
-        self.assertEqual(name, "RAGQAService")
+        self.assertEqual(name, "SupabaseRAGQAService")
 
     def test_invalid_mode_raises(self):
         from api.config import Settings
@@ -172,7 +173,7 @@ class TestSelectQAService(unittest.TestCase):
     def test_credentials_from_env_file_only_activate_rag(self):
         """
         Core regression test: credentials in .env but NOT in os.environ
-        must still cause _select_qa_service() to pick RAGQAService.
+        must still cause _select_qa_service() to pick Supabase RAG.
         """
         env_path = Path(tempfile.mktemp(suffix=".env"))
         env_path.write_text(
@@ -191,10 +192,12 @@ class TestSelectQAService(unittest.TestCase):
             # Confirm the credentials came from the file.
             self.assertTrue(bool(s.DATABASE_URL))
             self.assertTrue(bool(s.GROQ_API_KEY))
-            with patch("api.services.rag.RAGQAService.__init__",
-                       return_value=None):
+            with (
+                patch("api.services.rag.RAGQAService.__init__", return_value=None),
+                patch("api.services.supabase_rag.SupabaseRAGQAService.__init__", return_value=None),
+            ):
                 svc = _select_qa_service(s)
-        self.assertEqual(type(svc).__name__, "RAGQAService")
+        self.assertEqual(type(svc).__name__, "SupabaseRAGQAService")
 
 
 # ---------------------------------------------------------------------------

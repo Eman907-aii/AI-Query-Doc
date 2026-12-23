@@ -71,6 +71,10 @@ SYSTEM_PROMPT: str = (
     "say so clearly — do not guess or use external knowledge. "
     "Be concise and precise."
 )
+_CITATION_INSTRUCTION = (
+    " Cite each factual statement with the bracketed number of its supporting "
+    "excerpt, such as [1]. Never create a citation number not present in the context."
+)
 
 # Template used to build the user message.
 # {context} is replaced with numbered chunk excerpts.
@@ -186,8 +190,14 @@ class AnswerService:
         model: str | None = None,
         max_context_chunks: int = MAX_CONTEXT_CHUNKS,
         max_tokens: int = 512,
+        api_key: str | None = None,
+        require_citations: bool = False,
     ) -> None:
         self.model = model or settings.groq_model
+        self._api_key = api_key
+        self.system_prompt = (
+            SYSTEM_PROMPT + _CITATION_INSTRUCTION if require_citations else SYSTEM_PROMPT
+        )
         self.max_context_chunks = max_context_chunks
         self.max_tokens = max_tokens
         self._client: groq_module.Groq | None = None
@@ -200,9 +210,12 @@ class AnswerService:
     def _get_client(self) -> "groq_module.Groq":
         """Return the cached Groq client, creating it on first access."""
         if self._client is None:
-            settings.validate_groq_api_key()
+            if self._api_key is None:
+                settings.validate_groq_api_key()
             import groq
-            self._client = groq.Groq(api_key=settings.groq_api_key)
+            self._client = groq.Groq(
+                api_key=self._api_key if self._api_key is not None else settings.groq_api_key
+            )
             logger.debug("Groq client initialised (model=%s).", self.model)
         return self._client
 
@@ -314,7 +327,7 @@ class AnswerService:
         response = client.chat.completions.create(
             model=self.model,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": user_message},
             ],
             max_tokens=self.max_tokens,
@@ -362,4 +375,4 @@ class AnswerService:
             context=context_text,
             question=question.strip() if isinstance(question, str) else "",
         )
-        return SYSTEM_PROMPT, user_message
+        return getattr(self, "system_prompt", SYSTEM_PROMPT), user_message

@@ -62,10 +62,13 @@ class DocumentRecord(APIModel, frozen=True):
     doc_id: UUID = Field(description="Unique document identifier.")
     filename: str = Field(min_length=1, description="Sanitized basename, preserving case.")
     file_type: FileType = Field(description="Validated document format.")
-    size_bytes: int = Field(gt=0, description="Original file length in bytes.")
+    size_bytes: int | None = Field(
+        gt=0,
+        description="Original file length when known; the Supabase schema does not store it.",
+    )
     uploaded_at: AwareDatetime = Field(description="ISO 8601 upload timestamp in UTC.")
-    status: Literal["stored_mock", "indexed", "failed"] = Field(
-        description="Processing state. The in-memory implementation creates stored_mock records."
+    status: Literal["stored_mock", "indexed", "active", "processing", "failed"] = Field(
+        description="Document processing state."
     )
 
     @field_validator("uploaded_at")

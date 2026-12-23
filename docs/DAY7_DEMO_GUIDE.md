@@ -3,7 +3,7 @@
 > **Role:** AI Engineer (Backend & Database) — Muniba
 > **Date:** Day 7 Sprint Demo
 > **Branch:** `fix/retrieval-bugs`
-> **Status:** All automated tests passing (459 passed, 10 skipped, 0 failed)
+> **Status:** This guide describes the Supabase-backed API path; automated test results are reported with the implementation.
 
 ---
 
@@ -12,7 +12,7 @@
 1. [Backend Architecture Overview](#1-backend-architecture-overview)
 2. [Complete RAG Workflow](#2-complete-rag-workflow)
 3. [Pre-Demo Configuration](#3-pre-demo-configuration)
-4. [Database Migration](#4-database-migration)
+4. [Database Schema](#4-database-schema)
 5. [Starting the Backend](#5-starting-the-backend)
 6. [API Endpoints Reference](#6-api-endpoints-reference)
 7. [Step-by-Step Demo Instructions](#7-step-by-step-demo-instructions)
@@ -40,13 +40,13 @@
 │               EmbeddingService ◄── all-MiniLM-L6-v2  (384-dim)     │
 │               Supabase PostgreSQL + pgvector                         │
 │                       │                                              │
-│  POST /ask ───► RAGQAService                                         │
+│  POST /ask ───► SupabaseRAGQAService                                 │
 │                       │                                              │
 │               EmbeddingService.embed_one(question)                   │
-│               search_similar_chunks()  ◄── pgvector cosine          │
-│               min_score filter (default 0.30)                        │
+│               match_document_chunks() ◄── pgvector cosine            │
+│               active documents, threshold 0.30                       │
 │               AnswerService  ◄── Groq openai/gpt-oss-120b           │
-│               CitationBuilder ◄── DB-backed page numbers only       │
+│               numbered citations ◄── retrieved chunks only          │
 │                       │                                              │
 │               AskResponse { answer, sources }                        │
 └─────────────────────────────────────────────────────────────────────┘
@@ -57,14 +57,16 @@
 | Module | Location | Purpose |
 |---|---|---|
 | API layer | `api/` | FastAPI routes, schemas, middleware |
-| Pipeline | `api/services/pipeline.py` | Ingest / delete / answer orchestration |
-| RAG service | `api/services/rag.py` | Retrieve → threshold → LLM → cite |
+| Legacy pipeline | `api/services/pipeline.py` | Existing SQLAlchemy ingestion and QA helpers |
+| Supabase ingestion | `api/services/supabase_pipeline.py` | SHA-256 dedupe, extract, chunk, embed, activate |
+| Supabase store | `rag/supabase_store.py` | Psycopg access to `public.documents`, `public.document_chunks`, and RPC |
+| Supabase RAG | `api/services/supabase_rag.py` | RPC retrieval → threshold → Groq → cite |
 | Extraction | `extraction/extractor.py` | PDF (PyMuPDF) & TXT text extraction |
 | Chunking | `chunking/chunker.py` | Word-window sliding chunker |
 | Embeddings | `embeddings/service.py` | Sentence-transformers 384-dim vectors |
 | Retrieval | `retrieval/service.py` | pgvector cosine similarity + min_score |
 | LLM | `llm/service.py` | Groq chat completion |
-| Citations | `llm/citations.py` | Deduplication, numbering, DB-sourced pages |
+| Legacy citations | `llm/citations.py` | Citation aggregation for the SQLAlchemy pipeline |
 | DB models | `database/models.py` | SQLAlchemy ORM (`Document`, `Chunk`) |
 | DB CRUD | `database/crud.py` | All database read/write operations |
 | Config | `api/config.py` | Pydantic settings from env |
@@ -79,32 +81,34 @@
 Client → POST /upload (multipart PDF/TXT, max 10 MB)
     │
     ├─ validate_upload()          validates extension, size, encoding, PDF header
-    ├─ ingest_document()
+    ├─ ingest_supabase_document()  (when DATABASE_URL is configured)
     │       ├─ extract_text()     PyMuPDF → [{page: int, text: str}, …]
     │       ├─ chunk_pages()      [{text, page, index}, …]  (300 words, 50 overlap)
     │       ├─ EmbeddingService   embed_chunks() → 384-dim float32 vectors
-    │       └─ database.crud      create_document() + create_chunk() × N
-    └─ InMemoryDocumentStore      stores record + raw bytes in memory
+    │       └─ SupabaseStore      documents + document_chunks (transactional activation)
+    └─ InMemoryDocumentStore      caches upload bytes/size for this process only
 ```
 
 **Upload status values in response:**
 - `"stored_mock"` — DATABASE_URL not configured; file stored in `InMemoryDocumentStore` (in-memory only, lost on restart).
-- `"indexed"` — Full pipeline succeeded; embeddings and chunks persisted in Supabase. Document metadata and raw bytes remain in `InMemoryDocumentStore` and are lost on restart.
-- `"failed"` — Extraction/embedding/DB error; file stored in memory but not searchable.
+- `"active"` — Full pipeline succeeded; document and embeddings persisted in Supabase.
+- `"processing"` — The document is being indexed.
+- `"failed"` — Extraction/embedding/indexing failed; it is not searchable.
+- `"indexed"` — Legacy SQLAlchemy pipeline status retained for compatibility.
 
 ### Question path  (`POST /ask`)
 
 ```
 Client → POST /ask { "question": "…" }
     │
-    ├─ RAGQAService.answer()
+    ├─ SupabaseRAGQAService.answer() (when DATABASE_URL is configured)
     │       ├─ EmbeddingService.embed_one(question)   → 384-dim query vector
-    │       ├─ search_similar_chunks()                 pgvector <=> cosine
-    │       ├─ min_score filter (default 0.30)
+    │       ├─ public.match_document_chunks()           pgvector cosine RPC
+    │       ├─ match threshold (default 0.30)
     │       │       ├─ [empty] → NOT_FOUND_ANSWER  (no LLM call)
     │       │       └─ [relevant chunks] →
     │       ├─ AnswerService.answer()                  Groq LLM
-    │       └─ CitationBuilder.build()                 deduplicate by (doc, page)
+    │       └─ Citation validation                     only retrieved chunk numbers accepted
     └─ AskResponse { answer: str, sources: [{doc, page, snippet}] }
 ```
 
@@ -112,8 +116,8 @@ Client → POST /ask { "question": "…" }
 
 | DATABASE_URL | GROQ_API_KEY | Active service |
 |---|---|---|
-| ✅ Set | ✅ Set | `RAGQAService` — full RAG pipeline |
-| ✅ Set | ❌ Missing | `MockQAService` — hardcoded demo answer |
+| ✅ Set | ✅ Set | `SupabaseRAGQAService` — full RAG pipeline |
+| ✅ Set | ❌ Missing | Supabase retrieval; `/ask` returns HTTP 503 until Groq is configured |
 | ❌ Missing | any | `MockQAService` — hardcoded demo answer |
 
 ---
@@ -136,48 +140,36 @@ Client → POST /ask { "question": "…" }
 
 ### 3.3 Configure `.env`
 
-Open `.env` in the project root and fill in the two required values:
+Open `.env` in the project root. Set `DATABASE_URL` and `GROQ_API_KEY` for the
+RAG API, plus the storage and API authentication values below:
 
 ```dotenv
 # Replace the placeholders — do NOT commit this file
-DATABASE_URL=postgresql+psycopg2://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
+DATABASE_URL=postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:5432/postgres
 GROQ_API_KEY=gsk_...
+SUPABASE_URL=https://[PROJECT_REF].supabase.co
+SUPABASE_SERVICE_ROLE_KEY=
+SUPABASE_STORAGE_BUCKET=documents
+API_AUTH_TOKEN=
 ```
 
-Leave all other lines as-is or use defaults from `.env.example`.
-
-> **Note:** The `GROQ_MODEL` defaults to `openai/gpt-oss-120b`. To use a different model (e.g. `llama-3.3-70b-versatile`) add: `GROQ_MODEL=llama-3.3-70b-versatile`
+`GROQ_MODEL` is optional and defaults to `openai/gpt-oss-120b`. The psycopg
+database connection does not require `SUPABASE_PROJECT_REF` or
+`SUPABASE_ANON_KEY`; Storage requires `SUPABASE_URL` and the server-only
+`SUPABASE_SERVICE_ROLE_KEY`. Create a **private** bucket named `documents`, or
+set `SUPABASE_STORAGE_BUCKET` to another private bucket name. `API_AUTH_TOKEN`
+must be a high-entropy secret of at least 32 characters and must also be set in
+Streamlit Cloud secrets under the same name. The Streamlit server sends this
+bearer token over HTTPS; never put the service-role key in Streamlit secrets.
 
 ---
 
-## 4. Database Migration
+## 4. Database Schema
 
-The migration adds all required columns to the Supabase schema. It is **idempotent** (safe to run multiple times).
-
-```bash
-# Verify DATABASE_URL is set, then run:
-python -m database.migrate_v2
-
-# Expected output:
-# [MIGRATE] Enable pgvector extension          OK
-# [MIGRATE] Add documents.file_type column     OK
-# [MIGRATE] Add documents.file_size_bytes column OK
-# [MIGRATE] Add documents.metadata column      OK
-# [MIGRATE] Add chunk_index column             OK
-# [MIGRATE] Add embedding column (vector 384)  OK
-# …
-# [MIGRATE] All steps completed successfully.
-```
-
-Verify connectivity separately:
-
-```bash
-python -m database.connection
-
-# Expected output:
-# [DB OK] Connected to: PostgreSQL 17.12 on …
-# [DB OK] pgvector extension is enabled.
-```
+The Supabase integration expects the already-provisioned `public.documents`,
+`public.document_chunks`, and `public.match_document_chunks()` objects. It uses
+psycopg directly and does not apply schema changes. Do not run the legacy
+`database.migrate_v2` migration against this schema.
 
 ---
 
@@ -186,7 +178,7 @@ python -m database.connection
 ### Install dependencies
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-rag.txt
 ```
 
 ### Start the FastAPI server
@@ -260,7 +252,10 @@ Uploads a PDF or TXT file, validates it, and indexes it for retrieval.
 ```
 
 **Status field values:**
-- `"indexed"` — Successfully extracted, embedded and stored in Supabase.
+- `"active"` — Successfully extracted, embedded and stored in Supabase.
+- `"processing"` — Indexing is in progress.
+- `"failed"` — Indexing failed and the document is not searchable.
+- `"indexed"` — Legacy SQLAlchemy status retained for compatibility.
 - `"stored_mock"` — Database not configured; in-memory only (lost on restart).
 - `"failed"` — Pipeline error; document stored in memory but not searchable.
 
@@ -345,7 +340,7 @@ Asks a question against all indexed documents using the full RAG pipeline.
 
 **Error responses:**
 - `422` — Empty or whitespace-only question.
-- `503` — GROQ_API_KEY not configured (returned when RAG mode is forced but key is absent).
+- `503` — Groq is not configured or Supabase is temporarily unavailable.
 
 ---
 
@@ -444,7 +439,7 @@ curl -X DELETE http://127.0.0.1:8000/documents/<doc_id>
 
 **Key points to highlight:**
 - `answer` contains inline citation marker `[1]`.
-- `sources[0].page` matches the actual page in the PDF — sourced from the database, never guessed by the LLM.
+- `sources[0].page` matches the page metadata on the retrieved chunk, never guessed by the LLM.
 - `sources[0].doc` is the exact filename as uploaded.
 
 ---
@@ -480,9 +475,9 @@ curl -X DELETE http://127.0.0.1:8000/documents/<doc_id>
 **Question:** Ask something that appears in one but not the other.
 
 **Expected behaviour:**
-- Only the relevant document appears in `sources`.
-- Chunks from other documents do not appear, even if they were retrieved.
-- Multiple pages from the same document merge into one citation entry.
+- Retrieved chunks are returned as sources in relevance order.
+- Source filenames, pages and snippets come from retrieval results, not generated metadata.
+- Citation markers outside the retrieved source range are rejected as not found.
 
 ---
 
@@ -503,24 +498,22 @@ curl -X DELETE http://127.0.0.1:8000/documents/<doc_id>
 
 ### Source of truth: the database, never the LLM
 
-Citations are built entirely from `RetrievalResult` objects produced by the retrieval layer. The LLM generates the answer prose only. It never contributes to:
+Citation metadata is built entirely from `RetrievalResult` objects produced by the retrieval layer. The LLM emits numbered markers in its answer, which the API validates against the retrieved chunk count. It never contributes to:
 
 - Document filenames (`doc`)
 - Page numbers (`page`)
 - Chunk snippets (`snippet`)
 
-### Deduplication by (document, page)
+### Source ordering
 
-If two chunks from the same document and same page are both retrieved, `CitationBuilder` merges them into one `SourceItem`. Their snippets are joined with ` … `.
+Supabase sources remain in vector-retrieval order. The existing SQLAlchemy service continues to use its `CitationBuilder` behavior.
 
 ### Page number guarantee
 
 ```
-pgvector query → Chunk.page_number (DB field, 1-based)
-                     ↓
-            CitationBuilder.build()
-                     ↓
-            SourceItem.page  ← always from DB
+pgvector RPC → chunk metadata.page_number (1-based)
+                    ↓
+          SourceItem.page  ← always from retrieved metadata
 ```
 
 If a chunk was ingested without a page number (`page_number IS NULL`), that citation is **dropped entirely** — the page is never fabricated.
@@ -538,15 +531,15 @@ Citations are ordered by best cosine similarity score, descending. `[1]` is alwa
 **Cause:** `DATABASE_URL` uses the **direct connection** host (`db.xxx.supabase.co`), which is blocked outside Supabase's infrastructure.
 **Fix:** Replace with the **Session Pooler** URI from Supabase Dashboard → Project Settings → Database → Connection string (Session pooler tab, port 5432).
 
-### `/ask` always returns `"Test answer [1]"` (mock response)
+### `/ask` returns `"Test answer [1]"` (mock response)
 
-**Cause:** `QA_MODE=auto` falls back to `MockQAService` when `GROQ_API_KEY` is not set.
-**Fix:** Add `GROQ_API_KEY=gsk_...` to `.env` and restart the server.
+**Cause:** `DATABASE_URL` is not configured, or `QA_MODE=mock` is explicitly selected.
+**Fix:** Configure `DATABASE_URL` for Supabase RAG, configure `GROQ_API_KEY` for generated answers, and restart the server.
 
 ### Upload returns `"status": "failed"` with indexing message
 
-**Cause:** Database is reachable but the migration has not been run, or the connection is intermittent.
-**Fix:** Run `python -m database.migrate_v2` to apply the schema changes. The document is still stored in memory and can be re-indexed.
+**Cause:** Supabase is unreachable, required schema/function permissions are missing, or extraction/indexing failed.
+**Fix:** Check the service status and verify the pre-provisioned Supabase schema/function access. Do not run legacy migrations against the new schema.
 
 ### Upload returns HTTP 400 "could not be read as text"
 
@@ -554,36 +547,34 @@ Citations are ordered by best cosine similarity score, descending. `[1]` is alwa
 **Supported:** PDFs with selectable text, UTF-8 / UTF-8-BOM / Windows-1252 TXT files.
 **Not supported:** Scanned PDFs, password-protected PDFs, OCR.
 
-### Uploaded documents disappear after server restart
+### Uploaded metadata remains but cached file size is unavailable after restart
 
-**Cause:** `InMemoryDocumentStore` holds records in process memory. On restart it starts empty.
-**Workaround for demo:** Upload all demo documents after starting the server. Keep the server running.
+**Cause:** Supabase persists document metadata/chunks, but the provided schema has no file-size column and raw upload bytes are only cached in process memory.
+**Result:** `GET /documents` still lists the row, with `size_bytes: null` if it was not uploaded in the current process.
 
 ### pgvector extension error
 
-**Fix:** In Supabase Dashboard → Database → Extensions → search "vector" → Enable.
-Or via SQL Editor: `CREATE EXTENSION IF NOT EXISTS vector;`
+**Fix:** Confirm the pre-provisioned pgvector extension and vector-search function are available to the configured database role. This application does not run schema SQL.
 
-### "GROQ_API_KEY not configured" (HTTP 503)
+### `/ask` returns HTTP 503
 
-**Cause:** `QA_MODE=rag` was set explicitly but `GROQ_API_KEY` is absent.
-**Fix:** Add the key to `.env` or remove `QA_MODE` to let `auto` mode fall back gracefully.
+**Cause:** `GROQ_API_KEY` is missing, or Supabase cannot be reached.
+**Fix:** Configure the missing value and verify the database service/role permissions. With `DATABASE_URL` set, the API does not fall back to mock answers.
 
 ---
 
 ## 11. Automated Test Results
 
-> These are results from the automated test suite run against in-memory SQLite and mocked external services. They do **not** reflect live Supabase or Groq connectivity, which requires `.env` credentials.
+> These are results from the automated test suite run offline with mocked external services. They do **not** reflect live Supabase or Groq connectivity.
 
 **Full test suite result:**
 
 ```
-459 passed, 10 skipped, 0 failed
+485 passed, 10 skipped, 29 subtests passed
 ```
 
-The 10 skipped tests are intentional opt-in gates that require live credentials
-(`RUN_DB_TESTS=1`, `RUN_EMBED_TESTS=1`). All other tests run offline with
-in-memory databases and mocked LLM/embedding services.
+One PyMuPDF deprecation warning was reported. Skipped tests are opt-in database
+or embedding tests; no live credentials were used for this run.
 
 **Run the full test suite:**
 ```bash
@@ -596,7 +587,7 @@ python -m pytest -v --tb=short
 
 | Limitation | Detail |
 |---|---|
-| **In-memory document store** | Document metadata and raw file bytes are held in `InMemoryDocumentStore` and are lost after a server restart. Indexed chunks and vector embeddings are persisted in Supabase and survive restarts. |
+| **In-memory upload cache** | Supabase metadata and chunks persist across restarts. Raw upload bytes and size are only cached in `InMemoryDocumentStore`; after restart, listed `size_bytes` may be `null`. |
 | **Synchronous ingestion** | Large PDFs block the upload response while chunking and embedding run. No background task queue. |
 | **Scanned PDFs not supported** | OCR is out of scope. Only PDFs with selectable text can be indexed. |
 | **TXT = single page** | All TXT file content is treated as page 1. No page-level granularity. |
@@ -609,16 +600,9 @@ python -m pytest -v --tb=short
 
 ## 13. Live Verification
 
-> The following was verified during Day 7 demo preparation using the
-> configured Supabase project and Groq API key. Exact queries and document
-> names are omitted; no credentials are reproduced here.
-
-| Check | Result |
-|---|---|
-| `python -m database.connection` | ✅ Connected — PostgreSQL 17.12 |
-| pgvector extension | ✅ Enabled |
-| PDF upload (`POST /upload`) | ✅ `"status": "indexed"` — chunks written to Supabase |
-| `POST /ask` with in-document question | ✅ Answer returned with `sources` containing DB-backed page number |
+No Supabase or Groq connectivity check is performed by this guide. Offline
+tests do not establish that deployed credentials, schema permissions, or
+service availability are correct.
 
 ---
 
@@ -630,9 +614,8 @@ Use this checklist immediately before the demo.
 
 - [ ] `.env` contains a valid **Session Pooler** `DATABASE_URL` (host: `aws-0-*.pooler.supabase.com`)
 - [ ] `.env` contains a valid `GROQ_API_KEY`
-- [ ] Migration has been run: `python -m database.migrate_v2`
-- [ ] Database connectivity verified: `python -m database.connection` → shows `[DB OK]`
-- [ ] Dependencies installed: `pip install -r requirements.txt`
+- [ ] The provided Supabase schema/function already exists; do not run legacy migrations.
+- [ ] Dependencies installed: `pip install -r requirements.txt -r requirements-rag.txt`
 - [ ] Server started: `uvicorn api.main:app --reload --port 8000`
 - [ ] Health check passes: `curl http://127.0.0.1:8000/health` → `{"status": "ok", …}`
 - [ ] Swagger UI accessible: http://127.0.0.1:8000/docs
@@ -641,7 +624,7 @@ Use this checklist immediately before the demo.
 
 ### During demo
 
-- [ ] **Scenario A** — Upload PDF → confirm `"status": "indexed"` → ask in-document question → show `answer` + `sources` with page number
+- [ ] **Scenario A** — Upload PDF → confirm `"status": "active"` → ask in-document question → show `answer` + `sources` with page number
 - [ ] **Scenario B** — Ask an unrelated question → confirm `NOT_FOUND_ANSWER` + `"sources": []`
 - [ ] **Scenario D** — Show one error case (e.g. duplicate upload → 409, or oversized file → 413)
 - [ ] **Architecture walkthrough** — Briefly explain the RAG pipeline diagram (Section 2)
