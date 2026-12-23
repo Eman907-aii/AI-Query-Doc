@@ -93,12 +93,17 @@ class FakeEmbedder:
 
 class FakeAnswerService:
     def __init__(self, answer_text):
-        self.answer_text = answer_text
+        self.answer_texts = (
+            list(answer_text) if isinstance(answer_text, list) else [answer_text]
+        )
         self.received = None
+        self.calls = []
 
-    def answer(self, question, chunks):
+    def answer(self, question, chunks, *, citation_retry=False):
         self.received = (question, chunks)
-        return SimpleNamespace(answer_text=self.answer_text)
+        self.calls.append(citation_retry)
+        answer_index = min(len(self.calls) - 1, len(self.answer_texts) - 1)
+        return SimpleNamespace(answer_text=self.answer_texts[answer_index])
 
 
 def _client(store=None, documents=None, *, authenticated=True, storage=None):
@@ -343,6 +348,7 @@ def test_supabase_qa_calls_rpc_and_returns_grounded_source():
     assert response.sources[0].snippet == row["content"]
     assert llm.received[0] == "What leave do employees receive?"
     assert llm.received[1][0].chunk_index == 2
+    assert llm.calls == [False]
 
 
 def test_supabase_qa_logs_sanitized_retrieval_diagnostics(caplog):
@@ -461,17 +467,37 @@ def test_supabase_qa_logs_privacy_safe_citation_validation(
 def test_supabase_qa_fails_closed_without_valid_citations(answer_text):
     supabase = FakeSupabaseStore()
     supabase.match_document_chunks = lambda *args, **kwargs: [_retrieval_row()]
+    llm = FakeAnswerService(answer_text)
     service = SupabaseRAGQAService(
         Settings(DATABASE_URL="postgresql://offline-test", GROQ_API_KEY="test-key"),
         supabase,
         embedding_service=FakeEmbedder(),
-        answer_service=FakeAnswerService(answer_text),
+        answer_service=llm,
     )
 
     response = service.answer("What leave?")
 
     assert response.answer.startswith("The answer to your question could not be found")
     assert response.sources == []
+    assert llm.calls == [False, True]
+
+
+def test_supabase_qa_retries_once_and_accepts_a_valid_citation():
+    supabase = FakeSupabaseStore()
+    supabase.match_document_chunks = lambda *args, **kwargs: [_retrieval_row()]
+    llm = FakeAnswerService(["Uncited draft.", "Grounded answer [1]."])
+    service = SupabaseRAGQAService(
+        Settings(DATABASE_URL="postgresql://offline-test", GROQ_API_KEY="test-key"),
+        supabase,
+        embedding_service=FakeEmbedder(),
+        answer_service=llm,
+    )
+
+    response = service.answer("What leave?")
+
+    assert response.answer == "Grounded answer [1]."
+    assert len(response.sources) == 1
+    assert llm.calls == [False, True]
 
 
 def test_supabase_qa_returns_not_found_without_search_hits(caplog):

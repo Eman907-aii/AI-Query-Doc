@@ -397,6 +397,33 @@ class TestAnswerServiceUnit(unittest.TestCase):
         sys_msg = next(m["content"] for m in call_kwargs["messages"] if m["role"] == "system")
         self.assertEqual(sys_msg, SYSTEM_PROMPT)
 
+    def test_required_citation_prompt_uses_numbered_inline_source_format(self):
+        svc = AnswerService(
+            model="openai/gpt-oss-120b",
+            api_key="offline-test-key",
+            require_citations=True,
+        )
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = _make_groq_response("Answer [1].")
+        svc._client = mock_client
+
+        svc.answer("question", [_make_result()])
+
+        system_msg = mock_client.chat.completions.create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("exact inline source marker in the format [1], [2], etc.", system_msg)
+        self.assertIn("numbered excerpt in CONTEXT", system_msg)
+
+    def test_citation_retry_adds_stronger_inline_citation_instruction(self):
+        svc = _patched_service("Answer [1].")
+
+        svc.answer("question", [_make_result()], citation_retry=True)
+
+        messages = svc._client.chat.completions.create.call_args.kwargs["messages"]
+        user_msg = next(m["content"] for m in messages if m["role"] == "user")
+        self.assertIn("previous response did not satisfy the citation requirements", user_msg)
+        self.assertIn("exact inline citation such as [1] or [2]", user_msg)
+        self.assertIn("only the numbered sources that appear in CONTEXT", user_msg)
+
     def test_user_message_contains_question(self):
         svc = _patched_service()
         svc.answer("What is backpropagation?", [_make_result()])

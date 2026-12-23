@@ -99,6 +99,28 @@ class SupabaseRAGQAService:
         return not isinstance(page, bool) and isinstance(page, int) and page >= 1
 
     @staticmethod
+    def _validate_answer_citations(answer, retrieved_chunk_count: int) -> tuple[str, bool]:
+        answer_text = (answer.answer_text or "").strip()
+        citations = [int(value) for value in _CITATION_RE.findall(answer_text)]
+        answer_nonempty = bool(answer_text)
+        has_citation = bool(citations)
+        all_citations_in_range = has_citation and all(
+            1 <= citation <= retrieved_chunk_count for citation in citations
+        )
+        citation_valid = answer_nonempty and has_citation and all_citations_in_range
+        logger.info(
+            "RAG citation validation: answer_nonempty=%s has_citation=%s "
+            "all_citations_in_range=%s retrieved_chunk_count=%d "
+            "final_validation_passed=%s.",
+            answer_nonempty,
+            has_citation,
+            all_citations_in_range,
+            retrieved_chunk_count,
+            citation_valid,
+        )
+        return answer_text, citation_valid
+
+    @staticmethod
     def _not_found() -> AskResponse:
         return AskResponse(answer=NOT_FOUND_ANSWER, sources=[])
 
@@ -150,25 +172,16 @@ class SupabaseRAGQAService:
         if not chunks:
             return self._not_found()
 
-        answer = self._get_llm().answer(cleaned, chunks)
-        answer_text = (answer.answer_text or "").strip()
-        citations = [int(value) for value in _CITATION_RE.findall(answer_text)]
-        answer_nonempty = bool(answer_text)
-        has_citation = bool(citations)
-        all_citations_in_range = has_citation and all(
-            1 <= citation <= len(chunks) for citation in citations
-        )
-        citation_valid = answer_nonempty and has_citation and all_citations_in_range
-        logger.info(
-            "RAG citation validation: answer_nonempty=%s has_citation=%s "
-            "all_citations_in_range=%s retrieved_chunk_count=%d "
-            "final_validation_passed=%s.",
-            answer_nonempty,
-            has_citation,
-            all_citations_in_range,
+        llm = self._get_llm()
+        answer_text, citation_valid = self._validate_answer_citations(
+            llm.answer(cleaned, chunks),
             len(chunks),
-            citation_valid,
         )
+        if not citation_valid:
+            answer_text, citation_valid = self._validate_answer_citations(
+                llm.answer(cleaned, chunks, citation_retry=True),
+                len(chunks),
+            )
         if not citation_valid:
             return self._not_found()
 

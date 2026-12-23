@@ -72,8 +72,18 @@ SYSTEM_PROMPT: str = (
     "Be concise and precise."
 )
 _CITATION_INSTRUCTION = (
-    " Cite each factual statement with the bracketed number of its supporting "
-    "excerpt, such as [1]. Never create a citation number not present in the context."
+    " For every factual answer, cite each factual statement with an exact inline "
+    "source marker in the format [1], [2], etc. Each number must match a numbered "
+    "excerpt in CONTEXT and support the statement. Use only source numbers shown "
+    "in CONTEXT; never invent or alter a citation. If the context does not support "
+    "an answer, say so rather than guessing."
+)
+_CITATION_RETRY_INSTRUCTION = (
+    "Your previous response did not satisfy the citation requirements. Answer again "
+    "using the supplied CONTEXT only. Include at least one exact inline citation "
+    "such as [1] or [2] for every factual statement. Use only the numbered sources "
+    "that appear in CONTEXT; do not invent, alter, or cite an unsupported source. "
+    "If the CONTEXT is insufficient, say so without guessing."
 )
 
 # Template used to build the user message.
@@ -265,6 +275,8 @@ class AnswerService:
         self,
         question: str,
         retrieved_chunks: list[RetrievalResult],
+        *,
+        citation_retry: bool = False,
     ) -> AnswerResult:
         """
         Generate a grounded answer for ``question`` using ``retrieved_chunks``.
@@ -315,6 +327,8 @@ class AnswerService:
             context=context_text,
             question=cleaned_question,
         )
+        if citation_retry:
+            user_message = f"{user_message}\n\n{_CITATION_RETRY_INSTRUCTION}"
 
         logger.debug(
             "Calling Groq (model=%s, context_chunks=%d, max_tokens=%d).",
